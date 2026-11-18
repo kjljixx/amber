@@ -268,25 +268,28 @@ pub fn notify(title: &str, body: &str) -> JoinHandle<bool> {
     })
 }
 
-/// Handle for the cross-platform dimming overlay child process.
+/// One overlay child process, covering one screen.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-pub struct FocusOverlay {
+struct OverlayWindow {
     child: Option<std::process::Child>,
     input: Option<std::process::ChildStdin>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-impl FocusOverlay {
-    /// Whether the overlay child process is still alive.
-    pub fn is_running(&mut self) -> bool {
+impl OverlayWindow {
+    fn is_running(&mut self) -> bool {
         self.child
             .as_mut()
             .is_some_and(|child| child.try_wait().is_ok_and(|status| status.is_none()))
     }
 
-    /// Ask the overlay to close, then reap its process in the background.
-    pub fn close(mut self) {
-        self.request_close();
+    fn request_close(&mut self) {
+        if let Some(mut input) = self.input.take() {
+            let _ = input.write_all(b"close\n").and_then(|()| input.flush());
+        }
+    }
+
+    fn reap_in_background(&mut self) {
         if let Some(mut child) = self.child.take() {
             thread::spawn(move || {
                 let started = std::time::Instant::now();
@@ -306,21 +309,39 @@ impl FocusOverlay {
             });
         }
     }
-
-    fn request_close(&mut self) {
-        if let Some(mut input) = self.input.take() {
-            let _ = input.write_all(b"close\n").and_then(|()| input.flush());
-        }
-    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-impl Drop for FocusOverlay {
+impl Drop for OverlayWindow {
     fn drop(&mut self) {
         self.request_close();
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
+        }
+    }
+}
+
+/// Handle for the cross-platform dimming overlay: one child process per screen.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub struct FocusOverlay {
+    windows: Vec<OverlayWindow>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl FocusOverlay {
+    /// Whether any overlay child process is still alive.
+    pub fn is_running(&mut self) -> bool {
+        self.windows
+            .iter_mut()
+            .fold(false, |running, window| window.is_running() || running)
+    }
+
+    /// Ask every overlay to close, then reap their processes in the background.
+    pub fn close(mut self) {
+        for window in &mut self.windows {
+            window.request_close();
+            window.reap_in_background();
         }
     }
 }
@@ -334,33 +355,47 @@ pub fn show_focus_overlay(
 ) -> std::io::Result<Option<FocusOverlay>> {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
-        let mut command = Command::new(std::env::current_exe()?);
-        command.arg("--focus-overlay").arg(message);
-        if let Some([red, green, blue]) = accent {
-            command.args(["--accent", &format!("#{red:02x}{green:02x}{blue:02x}")]);
+        #[cfg(feature = "focus-check")]
+        let screens = amber::focus::screen_count().unwrap_or_else(|error| {
+            warn!(%error, "screen count unavailable; overlay covers one screen");
+            1
+        });
+        #[cfg(not(feature = "focus-check"))]
+        let screens = 1;
+        let executable = std::env::current_exe()?;
+        let mut windows = Vec::with_capacity(screens);
+        for screen in 0..screens {
+            let mut command = Command::new(&executable);
+            command.arg("--focus-overlay").arg(message);
+            command.args(["--screen", &screen.to_string()]);
+            if let Some([red, green, blue]) = accent {
+                command.args(["--accent", &format!("#{red:02x}{green:02x}{blue:02x}")]);
+            }
+            if let Some(task) = task {
+                command.args(["--task", task]);
+            }
+            if let Some(body) = body {
+                command.args(["--body", body]);
+            }
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                command.creation_flags(CREATE_NO_WINDOW);
+            }
+            let mut child = command.spawn()?;
+            let input = child.stdin.take();
+            windows.push(OverlayWindow {
+                child: Some(child),
+                input,
+            });
         }
-        if let Some(task) = task {
-            command.args(["--task", task]);
-        }
-        if let Some(body) = body {
-            command.args(["--body", body]);
-        }
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
-        }
-        let mut child = command.spawn()?;
-        let input = child.stdin.take();
-        Ok(Some(FocusOverlay {
-            child: Some(child),
-            input,
-        }))
+        info!(screens, "overlay processes started");
+        Ok(Some(FocusOverlay { windows }))
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {

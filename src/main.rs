@@ -43,10 +43,10 @@
 //! Sound from the machine moves the gradient from the start; `a` turns it off
 //! and on, and `--no-audio` starts with it off.
 //!
-//! The focus checker captures the primary screen every 20 seconds while a
+//! The focus checker captures every connected screen every 20 seconds while a
 //! chosen task is active during unpaused work phases. It pauses with the timer
 //! and during breaks, then starts a fresh 20-second delay when monitoring
-//! resumes. GPT-6 Luna Decisions checks whether the image looks off task; Amber
+//! resumes. GPT-6 Luna Decisions checks whether the images look off task; Amber
 //! sends a desktop notification after two consecutive off-task decisions. Pass
 //! `--no-focus-check` to disable it.
 //!
@@ -917,10 +917,10 @@ fn main() -> std::process::ExitCode {
         feature = "focus-check",
         any(target_os = "macos", target_os = "windows")
     ))]
-    if let Some((message, accent, task, body)) = focus_overlay_message() {
+    if let Some((message, accent, task, body, screen)) = focus_overlay_message() {
         // The parent discards this process's output, so errors go to the log.
         let _ = amber::log::init(false);
-        return match focus_overlay::run(message, accent, task, body) {
+        return match focus_overlay::run(message, accent, task, body, screen) {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(error) => {
                 warn!(target: FOCUS_OVERLAY, %error, "overlay failed");
@@ -943,14 +943,19 @@ fn main() -> std::process::ExitCode {
     feature = "focus-check",
     any(target_os = "macos", target_os = "windows")
 ))]
-fn focus_overlay_message(
-) -> Option<(String, Option<amber::Rgb>, Option<String>, Option<String>)> {
+fn focus_overlay_message() -> Option<(
+    String,
+    Option<amber::Rgb>,
+    Option<String>,
+    Option<String>,
+    usize,
+)> {
     let mut args = std::env::args().skip(1);
     if args.next()?.as_str() != "--focus-overlay" {
         return None;
     }
     let message = args.next().unwrap_or_else(|| OFF_TASK_TITLE.into());
-    let (mut accent, mut task, mut body) = (None, None, None);
+    let (mut accent, mut task, mut body, mut screen) = (None, None, None, 0);
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--accent" => {
@@ -961,10 +966,11 @@ fn focus_overlay_message(
             }
             "--task" => task = args.next(),
             "--body" => body = args.next(),
+            "--screen" => screen = args.next().and_then(|index| index.parse().ok()).unwrap_or(0),
             _ => {}
         }
     }
-    Some((message, accent, task, body))
+    Some((message, accent, task, body, screen))
 }
 
 /// Show the overlay, logging when it cannot be shown.

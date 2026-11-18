@@ -226,20 +226,27 @@ impl FocusChecker {
                         return;
                     }
                     let capture_started = Instant::now();
-                    let result = match capture_jpeg() {
-                        Ok(image) => {
+                    let result = match capture_jpegs() {
+                        Ok(images) => {
                             info!(
                                 check_id,
-                                bytes = image.len(),
+                                screens = images.len(),
+                                bytes = images.iter().map(Vec::len).sum::<usize>(),
                                 elapsed_ms = capture_started.elapsed().as_millis() as u64,
-                                "screenshot captured"
+                                "screenshots captured"
                             );
-                            keep(check_id, &format!("check-{check_id:04}.jpg"), &image);
+                            for (index, image) in images.iter().enumerate() {
+                                keep(
+                                    check_id,
+                                    &format!("check-{check_id:04}-screen-{}.jpg", index + 1),
+                                    image,
+                                );
+                            }
                             if worker_cancelled.load(Ordering::Relaxed) {
                                 info!(check_id, "check cancelled before the model request");
                                 return;
                             }
-                            client.is_off_task(&task, &image, check_id)
+                            client.is_off_task(&task, &images, check_id)
                         }
                         Err(message) => {
                             warn!(
@@ -326,17 +333,25 @@ impl Client {
         })
     }
 
-    fn is_off_task(&self, task: &str, jpeg: &[u8], check_id: u64) -> Result<Decision, String> {
-        let data_url = format!("data:image/jpeg;base64,{}", STANDARD.encode(jpeg));
-        let prompt = format!(
+    fn is_off_task(&self, task: &str, jpegs: &[Vec<u8>], check_id: u64) -> Result<Decision, String> {
+        let mut prompt = format!(
             "The user's current task is: {task}. Decide whether the visible computer activity is unrelated to making progress on this task. Count ordinary task work, research, communication required by the task, and brief transitions as on task. If an 'Let's get back on track' overlay is visible, ignore it and judge the underlying window instead. Amber is the user's focus timer: large clock digits over an animated gradient, with the task text. If Amber is the only visible window, judge it on task. If other windows are visible beside it, judge those windows as usual. If the screenshot is ambiguous, judge it on task."
         );
+        let mut state = Vec::new();
+        if jpegs.len() > 1 {
+            prompt.push_str(" Each image is one connected screen, the primary screen first. A screen that shows only Amber says nothing about the other screens: the task text on the Amber timer is not evidence of task work. Judge the other screens by what they show, and count the whole check as off task if any of them clearly shows unrelated activity.");
+        }
+        state.push(json!(prompt));
+        for (index, jpeg) in jpegs.iter().enumerate() {
+            if jpegs.len() > 1 {
+                state.push(json!(format!("Screen {} of {}:", index + 1, jpegs.len())));
+            }
+            let data_url = format!("data:image/jpeg;base64,{}", STANDARD.encode(jpeg));
+            state.push(json!({"type": "image_url", "image_url": {"url": data_url}}));
+        }
         let request = json!({
             "model": self.model,
-            "state": [
-                prompt,
-                {"type": "image_url", "image_url": {"url": data_url}}
-            ],
+            "state": state,
             "questions": {
                 "off_task": {
                     "type": "noul",
@@ -349,7 +364,7 @@ impl Client {
             }
         });
         let model_started = Instant::now();
-        info!(check_id, model = self.model, "model request started");
+        info!(check_id, model = self.model, screens = jpegs.len(), "model request started");
         debug!(check_id, prompt = %prompt, "model prompt");
         let response = self
             .agent
@@ -455,14 +470,50 @@ fn keep(check_id: u64, name: &str, contents: &[u8]) {
     }
 }
 
-fn capture_jpeg() -> Result<Vec<u8>, String> {
-    use xcap::Monitor;
+/// Position and size of one screen in pixels.
+#[derive(Clone, Copy, Debug)]
+pub struct Screen {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
 
-    let monitor = Monitor::all()
-        .map_err(|_| "Could not enumerate screens for capture".to_string())?
-        .into_iter()
-        .find(|monitor| monitor.is_primary().unwrap_or(false))
-        .ok_or_else(|| "Could not find the primary screen".to_string())?;
+/// Every connected screen, primary first, so an index names the same screen
+/// in the app and in each overlay process.
+fn monitors() -> Result<Vec<xcap::Monitor>, String> {
+    let mut monitors = xcap::Monitor::all()
+        .map_err(|_| "Could not enumerate screens for capture".to_string())?;
+    if monitors.is_empty() {
+        return Err("Could not find any screen".into());
+    }
+    monitors.sort_by_key(|monitor| !monitor.is_primary().unwrap_or(false));
+    Ok(monitors)
+}
+
+pub fn screen_count() -> Result<usize, String> {
+    monitors().map(|monitors| monitors.len())
+}
+
+pub fn screen(index: usize) -> Result<Screen, String> {
+    let monitors = monitors()?;
+    let monitor = monitors
+        .get(index)
+        .ok_or_else(|| format!("Screen {index} is not connected ({} found)", monitors.len()))?;
+    let read = |_| format!("Could not read the position of screen {index}");
+    Ok(Screen {
+        x: monitor.x().map_err(read)?,
+        y: monitor.y().map_err(read)?,
+        width: monitor.width().map_err(read)?,
+        height: monitor.height().map_err(read)?,
+    })
+}
+
+fn capture_jpegs() -> Result<Vec<Vec<u8>>, String> {
+    monitors()?.iter().map(capture_jpeg).collect()
+}
+
+fn capture_jpeg(monitor: &xcap::Monitor) -> Result<Vec<u8>, String> {
     let image = monitor
         .capture_image()
         .map_err(|_| "Screen capture failed; check screen recording permission".to_string())?;

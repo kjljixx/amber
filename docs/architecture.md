@@ -80,7 +80,7 @@ Task text + `ambient::describe` → `JevClient` request → `Design` (hues, layo
 `Capture` → `Analyzer` → `Excitement { level, pulse, activity, tone }` → `GradientView::set_excitement`.
 
 **Focus check (`amber` only)**
-Every 20 seconds in a work phase: screenshot → Luna Decisions → `Event::OffTask` → desktop notification and `focus_overlay` window.
+Every 20 seconds in a work phase: screenshots of all screens → Luna Decisions → `Event::OffTask` → desktop notification and `focus_overlay` window.
 
 ## Feature flags
 

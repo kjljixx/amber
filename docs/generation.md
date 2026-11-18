@@ -91,8 +91,8 @@ at 8x the rate Jev suggests by default. Jev is told the task and the moment (see
 below), and once it has made a gradient the task stays above the clock until a
 new one replaces it.
 
-The focus checker compares the selected task with a screenshot every 20
-seconds by default, starting 20 seconds after you choose a task. It pauses when
+The focus checker compares the selected task with a screenshot of every
+connected screen every 20 seconds by default, starting 20 seconds after you choose a task. It pauses when
 the timer is paused or during Pomodoro breaks, then starts a fresh 20-second
 delay when work resumes:
 
@@ -106,14 +106,15 @@ Focus checks are logged to `logs/run-<timestamp>-<pid>/focus.log` (see
 [Logs](#logs)). At the default `info` level each check logs its schedule,
 screenshot size, model status and timing, decision, streak, notification, and
 overlay events. Run with `--debug` to also save each
-screenshot as `focus/check-NNNN.jpg` and the raw model response as
+screenshot as `focus/check-NNNN-screen-S.jpg` (`S` counts from the primary screen) and the raw model response as
 `focus/check-NNNN-response.json`, and to log the prompt. These files can contain
 your screen contents, task text, and model response; `logs/` is ignored by Git.
 
-GPT-6 Luna Decisions receives the screenshot and task text through OpenRouter.
+GPT-6 Luna Decisions receives the screenshots (primary screen first, judged
+together) and task text through OpenRouter.
 From the second consecutive off-task decision onward, each off-task check sends
-a desktop notification and shows an always-on-top overlay with a dark, padded
-panel behind the reminder for eight seconds. The title is “Let's get back on
+a desktop notification and shows an always-on-top overlay on every screen, with
+a dark, padded panel behind the reminder, for eight seconds. The title is “Let's get back on
 track” and the supporting line is “Don't get distracted. Stay focused on your
 task” in both places. The timer caption combines the same two lines. After the
 first off-task decision, checks run every five seconds until an on-task
