@@ -3,6 +3,13 @@ use ratatui::{buffer::Buffer, layout::Rect, style::Color};
 
 use crate::color::{Oklab, Rgb, oklab_to_rgb, rgb_to_oklab};
 
+/// How much the blurred cover is strengthened, so a stroke only a few samples
+/// wide still gets nearly all of its darkening.
+const HALO_GAIN: f32 = 2.2;
+/// How much chroma is added per unit of darkening, so a pale color deepens
+/// instead of turning grey.
+const HALO_CHROMA: f32 = 2.5;
+
 /// Blend `color` at `alpha` (0 to 1) over the samples that `covered` selects.
 ///
 /// `area` is a grid of two samples per terminal row: `covered(column, row)` is
@@ -36,21 +43,22 @@ pub fn blend_samples(
     );
 }
 
-/// Darken the samples near whatever `covered` selects, only as far as needed
-/// to keep a translucent light text readable over them.
+/// Darken the samples on and around whatever `covered` selects, only as far as
+/// needed to keep a translucent light text readable over them.
 ///
 /// A sample whose OKLab lightness is above `limit` (0 to 1) is darkened toward
-/// black until it is at `limit`; darker samples are left alone. How much of
-/// that darkening is applied falls off smoothly with the distance to the
-/// nearest covered sample: all of it on the text, none `radius` samples away.
-/// Returns how many samples were darkened.
+/// `limit`, with its colors deepened; darker samples are left alone. How much of
+/// that darkening is applied follows a Gaussian blur of the covered samples, with
+/// a standard deviation of `blur` samples: most where the cover is dense, fading
+/// to none about 2.5 standard deviations away. Returns how many samples were
+/// darkened.
 ///
 /// Call it before the text is blended, so it works on the gradient's own
 /// colors. `area` and `covered` are as for [`blend_samples`].
 pub fn darken_around(
     buffer: &mut Buffer,
     area: Rect,
-    radius: u16,
+    blur: f32,
     limit: f32,
     covered: impl Fn(u16, u16) -> bool,
 ) -> usize {
@@ -59,56 +67,84 @@ pub fn darken_around(
         usize::from(area.width),
         usize::from(area.height.min(u16::MAX / 2)) * 2,
     );
-    if width == 0 || height == 0 || limit.is_nan() {
+    if width == 0 || height == 0 || limit.is_nan() || blur.is_nan() || blur <= 0.0 {
         return 0;
     }
     let limit = limit.clamp(0.0, 1.0);
-    let reach = usize::from(radius);
-    let falloff: Vec<f32> = (0..=reach)
-        .map(|distance| {
-            0.5 + 0.5 * (std::f32::consts::PI * distance as f32 / (reach + 1) as f32).cos()
-        })
-        .collect();
     let mut weight: Vec<f32> = (0..height)
         .flat_map(|row| (0..width).map(move |column| (column, row)))
         .map(|(column, row)| f32::from(covered(column as u16, row as u16)))
         .collect();
-    // The strongest nearby cover, seen through the falloff, one axis at a time.
-    for (length, stride, lines, line_stride) in
-        [(width, 1, height, width), (height, width, width, 1)]
-    {
-        let source = weight.clone();
-        for line in 0..lines {
-            for position in 0..length {
-                let nearest = position.saturating_sub(reach)..(position + reach + 1).min(length);
-                weight[line * line_stride + position * stride] = nearest
-                    .map(|other| {
-                        source[line * line_stride + other * stride]
-                            * falloff[position.abs_diff(other)]
-                    })
-                    .fold(0.0, f32::max);
-            }
-        }
-    }
+    gaussian_blur(&mut weight, width, height, blur);
     let mut darkened = 0;
     recolor_samples(
         buffer,
         area,
         |column, row| {
-            let weight = weight[usize::from(row) * width + usize::from(column)];
+            let weight =
+                (HALO_GAIN * weight[usize::from(row) * width + usize::from(column)]).min(1.0);
             (weight > 0.0).then_some(weight)
         },
         |weight, below| {
-            let [lightness, a, b] = rgb_to_oklab(below);
-            if lightness <= limit {
+            let color = rgb_to_oklab(below);
+            if color[0] <= limit {
                 return below;
             }
             darkened += 1;
-            let scale = 1.0 - weight * (1.0 - limit / lightness);
-            oklab_to_rgb([lightness * scale, a * scale, b * scale])
+            let amount = weight * (1.0 - limit / color[0]);
+            tone(color, 1.0 - amount, 1.0 + HALO_CHROMA * amount)
         },
     );
     darkened
+}
+
+/// Scale the OKLab lightness and chroma of the samples that `covered` selects,
+/// keeping their hue. `area` and `covered` are as for [`blend_samples`].
+pub fn tone_samples(
+    buffer: &mut Buffer,
+    area: Rect,
+    lightness: f32,
+    chroma: f32,
+    covered: impl Fn(u16, u16) -> bool,
+) {
+    recolor_samples(
+        buffer,
+        area,
+        |column, row| covered(column, row).then_some(()),
+        |(), below| tone(rgb_to_oklab(below), lightness, chroma),
+    );
+}
+
+fn tone([l, a, b]: Oklab, lightness: f32, chroma: f32) -> Rgb {
+    oklab_to_rgb([l * lightness, a * chroma, b * chroma])
+}
+
+/// Blur a `width` by `height` grid in place, one axis at a time, repeating the
+/// edge values beyond the grid.
+fn gaussian_blur(values: &mut [f32], width: usize, height: usize, deviation: f32) {
+    let reach = (2.5 * deviation).ceil() as usize;
+    let kernel: Vec<f32> = (0..=2 * reach)
+        .map(|index| (-0.5 * (index.abs_diff(reach) as f32 / deviation).powi(2)).exp())
+        .collect();
+    let total: f32 = kernel.iter().sum();
+    for (length, stride, lines, line_stride) in
+        [(width, 1, height, width), (height, width, width, 1)]
+    {
+        let source = values.to_vec();
+        for line in 0..lines {
+            for position in 0..length {
+                let sum: f32 = kernel
+                    .iter()
+                    .enumerate()
+                    .map(|(index, share)| {
+                        let other = (position + index).saturating_sub(reach).min(length - 1);
+                        share * source[line * line_stride + other * stride]
+                    })
+                    .sum();
+                values[line * line_stride + position * stride] = sum / total;
+            }
+        }
+    }
 }
 
 /// Recolor the samples that `select` gives a value for, with `recolor` told
@@ -267,29 +303,34 @@ mod tests {
     }
 
     #[test]
-    fn pale_samples_under_the_text_are_darkened_to_the_limit() {
+    fn pale_samples_under_a_dense_cover_are_darkened_to_the_limit_and_deepened() {
         let area = Rect::new(0, 0, 40, 20);
-        let mut buffer = filled(area, [250, 245, 235]);
-        let darkened = darken_around(&mut buffer, area, 6, 0.6, |column, row| {
-            (18..22).contains(&column) && (18..22).contains(&row)
+        let pale = [215, 225, 250];
+        let mut buffer = filled(area, pale);
+        let darkened = darken_around(&mut buffer, area, 3.0, 0.6, |column, row| {
+            (10..30).contains(&column) && (10..30).contains(&row)
         });
         assert!(darkened > 0);
         assert!((lightness(buffer[(20, 10)].fg) - 0.6).abs() < 0.02);
         assert!((lightness(buffer[(20, 10)].bg) - 0.6).abs() < 0.02);
+        let chroma = |color: Color| {
+            let Color::Rgb(r, g, b) = color else { panic!() };
+            let [_, a, b] = rgb_to_oklab([r, g, b]);
+            a.hypot(b)
+        };
+        assert!(chroma(buffer[(20, 10)].fg) > 1.5 * chroma(Color::Rgb(215, 225, 250)));
     }
 
     #[test]
-    fn the_darkening_fades_out_with_distance_and_stops_at_the_radius() {
+    fn the_darkening_fades_out_with_distance_and_stops() {
         let area = Rect::new(0, 0, 60, 30);
         let mut buffer = filled(area, [250, 245, 235]);
-        darken_around(&mut buffer, area, 6, 0.6, |column, row| {
-            (column, row) == (30, 30)
-        });
+        darken_around(&mut buffer, area, 3.0, 0.6, |column, _| column < 30);
         let pale = lightness(Color::Rgb(250, 245, 235));
-        let at = |distance: u16| lightness(buffer[(30 + distance, 15)].bg);
-        assert!(at(0) < at(2) && at(2) < at(4) && at(4) < pale);
-        assert!((at(7) - pale).abs() < 0.01);
-        assert!((lightness(buffer[(30, 6)].fg) - pale).abs() < 0.01);
+        // Column 29 is the last covered one, and the blur reaches 8 past it.
+        let at = |column: u16| lightness(buffer[(column, 15)].bg);
+        assert!(at(29) < at(31) && at(31) < at(33) && at(33) < pale);
+        assert!((at(38) - pale).abs() < 0.01);
     }
 
     #[test]
@@ -297,7 +338,7 @@ mod tests {
         let area = Rect::new(0, 0, 20, 10);
         let mut buffer = filled(area, [60, 70, 120]);
         let before = buffer.clone();
-        let darkened = darken_around(&mut buffer, area, 6, 0.6, |_, _| true);
+        let darkened = darken_around(&mut buffer, area, 3.0, 0.6, |_, _| true);
         assert_eq!(darkened, 0);
         assert_eq!(buffer, before);
     }
@@ -307,7 +348,7 @@ mod tests {
         let area = Rect::new(0, 0, 20, 10);
         let mut buffer = filled(area, [255, 255, 255]);
         let before = buffer.clone();
-        assert_eq!(darken_around(&mut buffer, area, 6, 0.6, |_, _| false), 0);
+        assert_eq!(darken_around(&mut buffer, area, 3.0, 0.6, |_, _| false), 0);
         assert_eq!(buffer, before);
     }
 }

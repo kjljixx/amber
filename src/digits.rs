@@ -162,6 +162,11 @@ impl Digits {
         self.color = color;
     }
 
+    /// Change the digit opacity without rebuilding the layout.
+    pub fn set_alpha(&mut self, alpha: f32) {
+        self.alpha = alpha;
+    }
+
     /// The smallest rectangle of terminal cells that holds the digits when they
     /// are rendered into `area`, or `None` if nothing fits and nothing is drawn.
     /// A host can use it to place something next to the digits.

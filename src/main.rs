@@ -97,6 +97,7 @@ use amber::{
     presets,
     sync::{self, ClockWire, GradientWire, Inbound, Link, PhaseWire, Request, Shared, ViewWire},
     tasks::{self, Loader, todoist::Todoist},
+    tone_samples,
 };
 use chrono::{Local, NaiveTime, Timelike};
 use crossterm::event::{self, Event, KeyCode, KeyModifiers};
@@ -139,12 +140,15 @@ const WORK_PERIODS: u8 = 4;
 const ALPHA: f32 = 0.6;
 /// Opacity of the unlit part of the bars.
 const DIM_ALPHA: f32 = 0.25;
-/// How far the darkening around the digits and bars reaches, in half-block
-/// samples, and the lightest the gradient may be under them (OKLab, 0 to 1).
-/// A white text at `ALPHA` is then at least 0.23 lighter than what is behind it.
-const HALO_RADIUS: u16 = 6;
-const HALO_LIMIT: f32 = 0.8;
-const STRONG_HALO_LIMIT: f32 = 0.7;
+/// How soft the darkening around the digits and bars is, as a blur's standard
+/// deviation in half-block samples, and the lightness (OKLab, 0 to 1) that pale
+/// gradient under them is darkened toward.
+const HALO_BLUR: f32 = 4.5;
+const HALO_LIMIT: f32 = 0.72;
+/// While paused or on a break, where the tinted digits are less light than white
+/// ones: darken further and make the digits more opaque.
+const STRONG_HALO_LIMIT: f32 = 0.68;
+const STRONG_ALPHA: f32 = 0.78;
 /// Gradient animation rate before Jev suggests one, in radians per second.
 const BASE_SPEED: f64 = 0.15;
 /// Speed steps above 1x at the start: each is a factor of the square root of
@@ -166,9 +170,10 @@ const PAUSE_OVERLAY_INTERVAL: Duration = Duration::from_secs(5);
 /// How long to listen to silence before suggesting something is wrong.
 #[cfg(feature = "audio")]
 const SILENCE_HINT_AFTER: Duration = Duration::from_secs(8);
-/// How far the caption's backing is darkened, and how many cells it reaches
-/// past each end of the text.
-const SCRIM_ALPHA: f32 = 0.4;
+/// How the caption's backing scales the gradient's lightness and chroma, and how
+/// many cells it reaches past each end of the text.
+const SCRIM_LIGHTNESS: f32 = 0.6;
+const SCRIM_CHROMA: f32 = 1.4;
 const SCRIM_PADDING: u16 = 2;
 const PURE_WHITE: &str = "pure white";
 /// The task that scheduled work starts at home.
@@ -497,16 +502,17 @@ fn draw_halo(
         .then(|| Bars::layout(area.width, area.height))
         .flatten();
     let digits = text.covered(area);
-    let halo_limit = if stronger_halo {STRONG_HALO_LIMIT} else {HALO_LIMIT};
-    let mut darkened_samples = darken_around(buffer, area, HALO_RADIUS, halo_limit, |column, row| {
+    let limit = if stronger_halo {
+        STRONG_HALO_LIMIT
+    } else {
+        HALO_LIMIT
+    };
+    darken_around(buffer, area, HALO_BLUR, limit, |column, row| {
         digits(column, row)
-    });
-    darkened_samples += darken_around(buffer, area, HALO_RADIUS, HALO_LIMIT, |column, row| {
-        bars
+            || bars
                 .as_ref()
                 .is_some_and(|bars| bars.segment_at(column.into(), row.into()).is_some())
-    });
-    return darkened_samples;
+    })
 }
 
 /// The text box for describing a gradient, and the description behind the
@@ -675,8 +681,8 @@ fn draw_task_line(frame: &mut Frame, row: Rect, task: &TaskLine) {
 }
 
 /// White bold text over the half blocks, centered in `row`, on a scrim: the
-/// gradient behind it is darkened so the text stays legible over pale areas.
-/// The scrim is translucent, so the gradient still shows through it, and it
+/// gradient behind it is darkened and its colors deepened so the text stays
+/// legible over pale areas. The gradient still shows through the scrim, which
 /// reaches a little past each end of the text.
 ///
 /// A letter's cell has one background color where the gradient has two, a top
@@ -701,7 +707,7 @@ fn draw_caption(buffer: &mut Buffer, row: Rect, text: &str) {
         width + 2 * SCRIM_PADDING,
         1,
     );
-    blend_samples(buffer, scrim, BLACK, SCRIM_ALPHA, |_, _| true);
+    tone_samples(buffer, scrim, SCRIM_LIGHTNESS, SCRIM_CHROMA, |_, _| true);
     let style = Style::default()
         .fg(Color::White)
         .add_modifier(Modifier::BOLD);
@@ -1279,8 +1285,11 @@ fn run() -> io::Result<()> {
         "amber started"
     );
     info!(
-        halo_radius = HALO_RADIUS,
+        halo_blur = HALO_BLUR,
         halo_limit = HALO_LIMIT,
+        strong_halo_limit = STRONG_HALO_LIMIT,
+        digit_alpha = ALPHA,
+        strong_digit_alpha = STRONG_ALPHA,
         "darkening around the digits and bars"
     );
     let config = match &options.config {
@@ -1843,6 +1852,7 @@ fn run() -> io::Result<()> {
                     if draw_halo(frame.buffer_mut(), area, &mut text, stronger_halo, task_view) > 0 {
                         frames_darkened += 1;
                     }
+                    text.set_alpha(if stronger_halo { STRONG_ALPHA } else { ALPHA });
                     frame.render_widget(&mut text, area);
                     if task_view {
                         draw_cycle(frame.buffer_mut(), area, clock.phase(), clock.progress(now));
