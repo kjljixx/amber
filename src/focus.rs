@@ -470,7 +470,7 @@ fn keep(check_id: u64, name: &str, contents: &[u8]) {
     }
 }
 
-/// Position and size of one screen in pixels.
+/// Position and size of one screen, in points on macOS and pixels on Windows.
 #[derive(Clone, Copy, Debug)]
 pub struct Screen {
     pub x: i32,

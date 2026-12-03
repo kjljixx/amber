@@ -70,7 +70,7 @@
 //!
 //! Scheduled work: `amber.json` (or `--config FILE`; see `amber.example.json`)
 //! can list times of day, such as `{"scheduled_work": ["09:00"]}`. At each, every
-//! day, home switches to a task called "Choose a task in Amber", and a task that is
+//! day, home switches to a task called "Going to Amber and choosing a task", and a task that is
 //! paused resumes. A task that is already running is left alone. With sync on,
 //! a follower's times start work on the primary.
 //!
@@ -177,7 +177,7 @@ const SCRIM_CHROMA: f32 = 1.4;
 const SCRIM_PADDING: u16 = 2;
 const PURE_WHITE: &str = "pure white";
 /// The task that scheduled work starts at home.
-const SCHEDULED_TASK: &str = "Choose a task in Amber";
+const SCHEDULED_TASK: &str = "Going to Amber and choosing a task";
 /// Machines that share a schedule each report the same time; one report is enough.
 const SCHEDULE_REPEAT: Duration = Duration::from_secs(60);
 const WHITE: [u8; 3] = [255, 255, 255];

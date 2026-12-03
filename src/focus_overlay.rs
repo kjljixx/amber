@@ -14,7 +14,7 @@ use eframe::egui::{self, Color32, ViewportBuilder};
 use tracing::{debug, info, warn};
 
 const DIM_ALPHA: u8 = 200;
-const SCRIM_ALPHA: u8 = 180;
+const SCRIM_ALPHA: u8 = 220;
 const BORDER_WIDTH: f32 = 6.0;
 const MAX_FIT_ATTEMPTS: u8 = 5;
 const BODY_PREFIX: &str = "Please navigate away from the distraction.\nStay focused on ";
@@ -176,11 +176,15 @@ impl Overlay {
     /// screen with another scale changes points per pixel, so the fit repeats
     /// until the window matches.
     fn fit_to_screen(&mut self, context: &egui::Context) {
-        let points_per_pixel = 1.0 / context.pixels_per_point();
+        let points_per_screen_unit = if cfg!(target_os = "macos") {
+            1.0
+        } else {
+            1.0 / context.pixels_per_point()
+        };
         let wanted = match self.screen {
             Some(screen) => egui::Rect::from_min_size(
-                egui::pos2(screen.x as f32, screen.y as f32) * points_per_pixel,
-                egui::vec2(screen.width as f32, screen.height as f32) * points_per_pixel,
+                egui::pos2(screen.x as f32, screen.y as f32) * points_per_screen_unit,
+                egui::vec2(screen.width as f32, screen.height as f32) * points_per_screen_unit,
             ),
             None => match context.input(|input| input.viewport().monitor_size) {
                 Some(size) => egui::Rect::from_min_size(egui::Pos2::ZERO, size),
